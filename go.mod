@@ -1,4 +1,4 @@
-module github.com/savely-krasovsky/raiffeisen-retail-api
+module github.com/SynteZZZ/raiffeisen-retail-api
 
 go 1.25.0
 
