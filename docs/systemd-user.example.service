@@ -1,0 +1,22 @@
+[Unit]
+Description=Export Raiffeisen Serbia transactions
+Documentation=https://github.com/SynteZZZ/raiffeisen-retail-api
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/raiffeisen-sync sync --output %h/.local/state/raiffeisen-sync
+LoadCredentialEncrypted=io.github.syntezzz.raiffeisen-sync.credentials:%h/.config/raiffeisen-sync/credentials/credentials.cred
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/raiffeisen-sync
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
