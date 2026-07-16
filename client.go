@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -16,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/shopspring/decimal"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/net/publicsuffix"
 	"golang.org/x/text/encoding"
@@ -25,13 +26,17 @@ import (
 )
 
 const (
+	bankHost  = "rol.raiffeisenbank.rs"
+	bankBase  = "https://" + bankHost
 	userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0"
-	origin    = "https://rol.raiffeisenbank.rs"
-	referer   = "https://rol.raiffeisenbank.rs/Retail/Home/Login"
+	origin    = bankBase
+	referer   = bankBase + "/Retail/Home/Login"
 
-	signalRBaseURL  = "https://rol.raiffeisenbank.rs/Retail/signalr"
+	signalRBaseURL  = bankBase + "/Retail/signalr"
 	signalRProtocol = "2.1"
 	ibankingHubData = `[{"name":"ibankinghub"}]`
+
+	requestTimeout = 45 * time.Second
 )
 
 type Client interface {
@@ -46,8 +51,9 @@ type Client interface {
 }
 
 type client struct {
-	logger     *slog.Logger
-	httpClient *http.Client
+	logger       *slog.Logger
+	httpClient   *http.Client
+	streamClient *http.Client
 }
 
 func NewClient() (Client, error) {
@@ -56,14 +62,61 @@ func NewClient() (Client, error) {
 		return nil, err
 	}
 
+	transport := &hostLockedTransport{base: &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	}}
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return fmt.Errorf("too many redirects")
+		}
+		return validateBankURL(req.URL)
+	}
+
 	return &client{
-		logger:     slog.Default(),
-		httpClient: &http.Client{Jar: jar},
+		logger:       slog.Default(),
+		httpClient:   &http.Client{Jar: jar, Transport: transport, Timeout: requestTimeout, CheckRedirect: checkRedirect},
+		streamClient: &http.Client{Jar: jar, Transport: transport, CheckRedirect: checkRedirect},
 	}, nil
 }
 
+type hostLockedTransport struct {
+	base http.RoundTripper
+}
+
+func (t *hostLockedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := validateBankURL(req.URL); err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
+}
+
+func validateBankURL(u *url.URL) error {
+	if u == nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), bankHost) {
+		return fmt.Errorf("refusing request outside %s", bankHost)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("refusing non-standard bank port")
+	}
+	return nil
+}
+
+func statusError(operation string, statusCode int) error {
+	return fmt.Errorf("%s: bank returned HTTP %d", operation, statusCode)
+}
+
 func (c *client) Login() error {
-	req, _ := http.NewRequest(http.MethodGet, "https://rol.raiffeisenbank.rs/Retail/Home/Login", nil)
+	req, err := http.NewRequest(http.MethodGet, bankBase+"/Retail/Home/Login", nil)
+	if err != nil {
+		return fmt.Errorf("create login request: %w", err)
+	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := c.httpClient.Do(req)
@@ -88,15 +141,19 @@ func (c *client) LoginFont(username string, password string) (*LoginFontResponse
 	if len(usernameBytes) < 8 {
 		usernameBytes = bytes.Join([][]byte{usernameBytes, bytes.Repeat([]byte{0}, 8-len(usernameBytes))}, nil)
 	}
+	defer clear(usernameBytes)
 
+	passwordBytes := []byte(password)
+	defer clear(passwordBytes)
 	saltedPassword := argon2.Key(
-		[]byte(password),
+		passwordBytes,
 		usernameBytes,
 		3,
 		4096,
 		1,
 		32,
 	)
+	defer clear(saltedPassword)
 
 	request := struct {
 		Username  string `json:"username"`
@@ -110,12 +167,16 @@ func (c *client) LoginFont(username string, password string) (*LoginFontResponse
 
 	buf := new(bytes.Buffer)
 	_ = json.NewEncoder(buf).Encode(request)
+	defer clear(buf.Bytes())
 
-	req, _ := http.NewRequest(
+	req, err := http.NewRequest(
 		http.MethodPost,
-		"https://rol.raiffeisenbank.rs/Retail/Protected/Services/RetailLoginService.svc/LoginFont",
+		bankBase+"/Retail/Protected/Services/RetailLoginService.svc/LoginFont",
 		buf,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("create credential login request: %w", err)
+	}
 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", userAgent)
@@ -130,8 +191,7 @@ func (c *client) LoginFont(username string, password string) (*LoginFontResponse
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("unexpected LoginFont status %d: %s", resp.StatusCode, string(body))
+		return nil, statusError("credential login", resp.StatusCode)
 	}
 
 	var response LoginFontResponse
@@ -247,11 +307,14 @@ func (c *client) LoginUPPush(firstStepTicket, pushRequestContent string, session
 	buf := new(bytes.Buffer)
 	_ = json.NewEncoder(buf).Encode(request)
 
-	req, _ := http.NewRequest(
+	req, err := http.NewRequest(
 		http.MethodPost,
-		"https://rol.raiffeisenbank.rs/Retail/Protected/Services/RetailLoginService.svc/LoginUPPush",
+		bankBase+"/Retail/Protected/Services/RetailLoginService.svc/LoginUPPush",
 		buf,
 	)
+	if err != nil {
+		return fmt.Errorf("create 2FA completion request: %w", err)
+	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", userAgent)
 
@@ -264,8 +327,7 @@ func (c *client) LoginUPPush(firstStepTicket, pushRequestContent string, session
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("unexpected LoginUPPush status %d: %s", resp.StatusCode, string(body))
+		return statusError("complete 2FA login", resp.StatusCode)
 	}
 
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
@@ -279,7 +341,10 @@ func (c *client) signalRNegotiate(ctx context.Context) (string, error) {
 		"&connectionData=" + url.QueryEscape(ibankingHubData) +
 		fmt.Sprintf("&_=%d", time.Now().UnixMilli())
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", fmt.Errorf("create SignalR negotiate request: %w", err)
+	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", referer)
@@ -291,8 +356,7 @@ func (c *client) signalRNegotiate(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("status %d: %s", resp.StatusCode, string(body))
+		return "", statusError("SignalR negotiate", resp.StatusCode)
 	}
 
 	var n signalRNegotiate
@@ -317,23 +381,30 @@ func (c *client) signalRListen(
 		"&connectionData=" + url.QueryEscape(ibankingHubData) +
 		fmt.Sprintf("&tid=%d", time.Now().UnixNano()%10)
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		errCh <- fmt.Errorf("create SignalR stream request: %w", err)
+		return
+	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", referer)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.streamClient.Do(req)
 	if err != nil {
-		errCh <- err
+		if ctx.Err() != nil {
+			errCh <- ctx.Err()
+		} else {
+			errCh <- fmt.Errorf("SignalR stream request failed")
+		}
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		errCh <- fmt.Errorf("connect status %d: %s", resp.StatusCode, string(body))
+		errCh <- statusError("SignalR connect", resp.StatusCode)
 		return
 	}
 
@@ -354,7 +425,7 @@ func (c *client) signalRListen(
 
 		var env signalREnvelope
 		if err := json.Unmarshal([]byte(payload), &env); err != nil {
-			c.logger.Warn("signalr: cannot parse message", "err", err, "raw", payload)
+			c.logger.Warn("signalr: cannot parse message", "err", err)
 			continue
 		}
 		if env.S == 1 {
@@ -368,6 +439,10 @@ func (c *client) signalRListen(
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		errCh <- err
+		return
+	}
+	if ctx.Err() == nil {
+		errCh <- fmt.Errorf("SignalR stream closed unexpectedly")
 	}
 }
 
@@ -377,19 +452,24 @@ func (c *client) signalRStart(ctx context.Context, token string) error {
 		"&connectionData=" + url.QueryEscape(ibankingHubData) +
 		fmt.Sprintf("&_=%d", time.Now().UnixMilli())
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return fmt.Errorf("create SignalR start request: %w", err)
+	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", referer)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("SignalR start request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("status %d: %s", resp.StatusCode, string(body))
+		return statusError("SignalR start", resp.StatusCode)
 	}
 	return nil
 }
@@ -409,7 +489,10 @@ func (c *client) signalRSend(ctx context.Context, token, ticket, username string
 		"&connectionToken=" + url.QueryEscape(token) +
 		"&connectionData=" + url.QueryEscape(ibankingHubData)
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("create SignalR send request: %w", err)
+	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Origin", origin)
@@ -417,12 +500,14 @@ func (c *client) signalRSend(ctx context.Context, token, ticket, username string
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("SignalR send request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("status %d: %s", resp.StatusCode, string(body))
+		return statusError("SignalR send", resp.StatusCode)
 	}
 
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
@@ -446,11 +531,14 @@ func (c *client) DashboardPreview() ([]*DashboardPreviewAccount, error) {
 	buf := new(bytes.Buffer)
 	_ = json.NewEncoder(buf).Encode(request)
 
-	req, _ := http.NewRequest(
+	req, err := http.NewRequest(
 		http.MethodPost,
-		"https://rol.raiffeisenbank.rs/Retail/Protected/Services/DataService.svc/GetDashboardsPreview",
+		bankBase+"/Retail/Protected/Services/DataService.svc/GetDashboardsPreview",
 		buf,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("create dashboard request: %w", err)
+	}
 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", userAgent)
@@ -465,46 +553,9 @@ func (c *client) DashboardPreview() ([]*DashboardPreviewAccount, error) {
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, statusError("dashboard", resp.StatusCode)
 	}
-
-	var response [][]string
-	if err := json.NewDecoder(bomRemover(resp.Body)).Decode(&response); err != nil {
-		c.logger.Error("Error while trying to decode dashboard preview response!", "err", err)
-		return nil, err
-	}
-
-	accounts := make([]*DashboardPreviewAccount, len(response))
-	for i, account := range response {
-		accounts[i] = &DashboardPreviewAccount{
-			Number:              account[5],
-			CurrencyCode:        account[11],
-			CurrencyCodeNumeric: account[10],
-		}
-
-		availableAmount, err := decimal.NewFromString(account[6])
-		if err != nil {
-			c.logger.Error("Cannot parse available amount!", "err", err)
-			continue
-		}
-		accounts[i].AvailableAmount = availableAmount
-
-		reservedAmount, err := decimal.NewFromString(account[4])
-		if err != nil {
-			c.logger.Error("Cannot parse reserved amount!", "err", err)
-			continue
-		}
-		accounts[i].ReservedAmount = reservedAmount
-
-		totalAmount, err := decimal.NewFromString(account[17])
-		if err != nil {
-			c.logger.Error("Cannot parse total amount!", "err", err)
-			continue
-		}
-		accounts[i].TotalAmount = totalAmount
-	}
-
-	return accounts, nil
+	return decodeDashboardPreview(resp.Body)
 }
 
 func (c *client) AllAccountBalance() ([]*AccountBalance, error) {
@@ -517,11 +568,14 @@ func (c *client) AllAccountBalance() ([]*AccountBalance, error) {
 	buf := new(bytes.Buffer)
 	_ = json.NewEncoder(buf).Encode(request)
 
-	req, _ := http.NewRequest(
+	req, err := http.NewRequest(
 		http.MethodPost,
-		"https://rol.raiffeisenbank.rs/Retail/Protected/Services/DataService.svc/GetAllAccountBalance",
+		bankBase+"/Retail/Protected/Services/DataService.svc/GetAllAccountBalance",
 		buf,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("create account balance request: %w", err)
+	}
 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", userAgent)
@@ -535,56 +589,9 @@ func (c *client) AllAccountBalance() ([]*AccountBalance, error) {
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, statusError("account balances", resp.StatusCode)
 	}
-
-	var response [][]string
-	if err := json.NewDecoder(bomRemover(resp.Body)).Decode(&response); err != nil {
-		c.logger.Error("Error while trying to decode all account balance response!", "err", err)
-		return nil, err
-	}
-
-	accounts := make([]*AccountBalance, len(response))
-	for i, account := range response {
-		accounts[i] = &AccountBalance{
-			Number:              account[1],
-			Description:         account[2],
-			CurrencyCode:        account[3],
-			CurrencyCodeNumeric: account[14],
-			ProductCoreID:       account[13],
-		}
-
-		availableAmount, err := decimal.NewFromString(account[5])
-		if err != nil {
-			c.logger.Error("Cannot parse available amount!", "err", err)
-			continue
-		}
-		accounts[i].AvailableAmount = availableAmount
-
-		totalAmount, err := decimal.NewFromString(account[4])
-		if err != nil {
-			c.logger.Error("Cannot parse total amount!", "err", err)
-			continue
-		}
-		accounts[i].TotalAmount = totalAmount
-
-		lastTransactionAmount, err := decimal.NewFromString(account[6])
-		if err != nil {
-			c.logger.Error("Cannot parse last transaction amount!", "err", err)
-			continue
-		}
-		accounts[i].LastTransactionAmount = lastTransactionAmount
-
-		d, err := time.Parse("02.01.2006 15:04:05", account[7])
-		if err != nil {
-			c.logger.Error("Cannot parse last transaction date!", "err", err)
-			continue
-		}
-		accounts[i].LastTransactionDate = d
-
-	}
-
-	return accounts, nil
+	return decodeAccountBalances(resp.Body)
 }
 
 func (c *client) TransactionalAccountTurnover(productCoreID string, accountNumber string, filter *TransactionalAccountTurnoverFilter) (*TransactionalAccountTurnover, error) {
@@ -602,11 +609,14 @@ func (c *client) TransactionalAccountTurnover(productCoreID string, accountNumbe
 	buf := new(bytes.Buffer)
 	_ = json.NewEncoder(buf).Encode(request)
 
-	req, _ := http.NewRequest(
+	req, err := http.NewRequest(
 		http.MethodPost,
-		"https://rol.raiffeisenbank.rs/Retail/Protected/Services/DataService.svc/GetTransactionalAccountTurnover",
+		bankBase+"/Retail/Protected/Services/DataService.svc/GetTransactionalAccountTurnover",
 		buf,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("create turnover request: %w", err)
+	}
 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", userAgent)
@@ -621,60 +631,9 @@ func (c *client) TransactionalAccountTurnover(productCoreID string, accountNumbe
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, statusError("account turnover", resp.StatusCode)
 	}
-
-	var response [][][]any
-	if err := json.NewDecoder(bomRemover(resp.Body)).Decode(&response); err != nil {
-		c.logger.Error("Error while trying to decode transactional account turnover response!", "err", err)
-		return nil, err
-	}
-
-	if len(response) == 0 {
-		return &TransactionalAccountTurnover{
-			Transactions: make(Transactions, 0),
-		}, nil
-	}
-
-	transactions := make([]*Transaction, len(response[0][1]))
-	for i, transaction := range response[0][1] {
-		transactions[i] = &Transaction{
-			CurrencyCodeNumeric: transaction.([]any)[1].(string),
-			CurrencyCode:        transaction.([]any)[2].(string),
-			Place:               transaction.([]any)[6].(string),
-			Reference:           transaction.([]any)[7].(string),
-			Description:         transaction.([]any)[11].(string),
-			ID:                  transaction.([]any)[12].(string),
-			Type:                TransactionType(transaction.([]any)[13].(string)),
-		}
-
-		creditAmount, err := decimal.NewFromString(transaction.([]any)[8].(string))
-		if err != nil {
-			c.logger.Error("Cannot parse credit amount for transaction", "err", err)
-			continue
-		}
-		debigAmount, err := decimal.NewFromString(transaction.([]any)[9].(string))
-		if err != nil {
-			c.logger.Error("Cannot parse debit amount for transaction", "err", err)
-			continue
-		}
-
-		if !creditAmount.IsZero() {
-			transactions[i].Amount = creditAmount.Neg()
-		}
-		if !debigAmount.IsZero() {
-			transactions[i].Amount = debigAmount
-		}
-
-		d, err := time.Parse("02.01.2006 15:04:05", transaction.([]any)[3].(string))
-		if err != nil {
-			c.logger.Error("Cannot parse transaction date!", "err", err)
-			continue
-		}
-		transactions[i].Date = d
-	}
-
-	return &TransactionalAccountTurnover{Transactions: transactions}, nil
+	return decodeTurnover(resp.Body)
 }
 
 func (c *client) TransactionalAccountReservedFunds(accountNumber string) (ReservedTransactions, error) {
@@ -688,11 +647,14 @@ func (c *client) TransactionalAccountReservedFunds(accountNumber string) (Reserv
 	buf := new(bytes.Buffer)
 	_ = json.NewEncoder(buf).Encode(request)
 
-	req, _ := http.NewRequest(
+	req, err := http.NewRequest(
 		http.MethodPost,
-		"https://rol.raiffeisenbank.rs/Retail/Protected/Services/DataService.svc/GetTransactionalAccountReservedFunds",
+		bankBase+"/Retail/Protected/Services/DataService.svc/GetTransactionalAccountReservedFunds",
 		buf,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("create reserved funds request: %w", err)
+	}
 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", userAgent)
@@ -707,37 +669,7 @@ func (c *client) TransactionalAccountReservedFunds(accountNumber string) (Reserv
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, statusError("reserved funds", resp.StatusCode)
 	}
-
-	var response [][]string
-	if err := json.NewDecoder(bomRemover(resp.Body)).Decode(&response); err != nil {
-		c.logger.Error("Error while trying to decode transactional account reserved funds response!", "err", err)
-		return nil, err
-	}
-
-	transactions := make([]*ReservedTransaction, len(response))
-	for i, transaction := range response {
-		transactions[i] = &ReservedTransaction{
-			CurrencyCodeNumeric: transaction[5],
-			CurrencyCode:        transaction[4],
-			Place:               transaction[2],
-		}
-
-		amount, err := decimal.NewFromString(transaction[3])
-		if err != nil {
-			c.logger.Error("Cannot parse amount for transaction", "err", err)
-			continue
-		}
-		transactions[i].Amount = amount.Neg()
-
-		d, err := time.Parse("02.01.2006 15:04:05", transaction[1])
-		if err != nil {
-			c.logger.Error("Cannot parse transaction date!", "err", err)
-			continue
-		}
-		transactions[i].Date = d
-	}
-
-	return transactions, nil
+	return decodeReservedTransactions(resp.Body)
 }

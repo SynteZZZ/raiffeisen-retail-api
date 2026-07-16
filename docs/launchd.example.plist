@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.github.syntezzz.raiffeisen-sync</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/raiffeisen-sync</string>
+    <string>sync</string>
+    <string>--output</string>
+    <string>/ABSOLUTE/PRIVATE/OUTPUT/DIRECTORY</string>
+  </array>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>10</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PRIVATE/OUTPUT/DIRECTORY/launchd.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PRIVATE/OUTPUT/DIRECTORY/launchd.stderr.log</string>
+</dict>
+</plist>

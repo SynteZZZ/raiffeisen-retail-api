@@ -27,3 +27,8 @@ go.work.sum
 
 # Goland
 .idea
+
+# Hardened exporter artifacts
+/raiffeisen-sync
+/transactions.json
+/private-data/
